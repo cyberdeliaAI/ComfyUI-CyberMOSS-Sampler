@@ -153,7 +153,30 @@ class NodeTests(unittest.TestCase):
             result = self.nodes.CyberMOSSSampler().sample(
                 object(), object(), latent, 42, "turbo", denoise=0)
         run.assert_not_called()
+        self.modules.comfy.sample.fix_empty_latent_channels.assert_not_called()
         self.assertIs(result[0], latent)
+
+    def test_zero_denoise_converts_only_the_preview_of_an_empty_latent(self):
+        fix = self.modules.comfy.sample.fix_empty_latent_channels
+        fix.side_effect = lambda model, samples, ratio: torch.zeros(samples.shape[0], 128, 2, 3)
+        model = object()
+        latent = {"samples": torch.zeros(3, 4, 4, 6), "downscale_ratio_spacial": 8}
+        vae = Mock()
+        vae.decode.return_value = torch.zeros(1, 32, 48, 3)
+        comfy_nodes = Mock()
+        comfy_nodes.PreviewImage.return_value.save_images.return_value = {"ui": {"images": ["ok"]}}
+        with patch.dict(sys.modules, {"nodes": comfy_nodes}), patch.object(self.nodes, "run_sampling") as run:
+            result = self.nodes.CyberMOSSSampler().sample(model, [], latent, 42, "full", denoise=0, vae=vae)
+        run.assert_not_called()
+        fix.assert_called_once()
+        self.assertIs(fix.call_args.args[0], model)
+        self.assertEqual(fix.call_args.args[1].shape, (1, 4, 4, 6))
+        self.assertEqual(fix.call_args.args[2], 8)
+        self.assertEqual(vae.decode.call_args.args[0].shape, (1, 128, 2, 3))
+        self.assertEqual(result["ui"]["images"], ["ok"])
+        self.assertIs(result["result"][0], latent)
+        self.assertEqual(latent["samples"].shape, (3, 4, 4, 6))
+        self.assertEqual(latent["downscale_ratio_spacial"], 8)
 
     def test_widget_order(self):
         definition = self.nodes.CyberMOSSSampler.INPUT_TYPES()

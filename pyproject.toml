@@ -1,6 +1,6 @@
 [project]
 name = "cybermoss-sampler"
-version = "0.1.1"
+version = "0.1.2"
 description = "A preset-driven MOSS-Image sampler and 128-channel empty latent node for ComfyUI, with Turbo and full-model presets, constant CFG, negative-branch layer skipping and direct manual tuning."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -7,9 +7,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from cybermoss_sampler.noise import contract_noise
+from cybermoss_sampler.noise import contract_noise, make_step_noise
 from cybermoss_sampler.presets import PRESETS
-from cybermoss_sampler.schedules import build_schedule
+from cybermoss_sampler.schedules import build_schedule, build_sampling_schedule
 from support import engine_modules
 
 
@@ -58,6 +58,32 @@ class SamplingTests(unittest.TestCase):
         self.assertTrue(torch.equal(first, run(123)))
         self.assertFalse(torch.equal(first, run(124)))
 
+    def test_unindexed_step_noise_keeps_previous_stream_and_global_rng(self):
+        x = latent(2, 128, 2, 2)
+        seed = 0xffffffffffffffff
+        reference = torch.Generator(device="cpu").manual_seed((seed + 0x5EED) & 0xffffffffffffffff)
+        state = torch.random.get_rng_state()
+        draw = make_step_noise(seed)
+        for _ in range(3):
+            self.assertTrue(torch.equal(draw(x), torch.randn(x.shape, generator=reference)))
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+
+    def test_restart_and_eta_follow_batch_indices_across_reordering_and_slicing(self):
+        for restart, eta in ((.25, 0), (0, 1), (.25, 1)):
+            sigmas = build_schedule(8, restart_frac=restart, sigma_r=.65, plunge=True)
+
+            def sample(indices):
+                return self.engine.cybermoss_sampler_loop(
+                    lambda x, sigma: x * .7, latent(len(indices), 128, 2, 2), sigmas,
+                    eta0=eta, restart_seed=42, batch_index=indices)
+
+            with self.subTest(restart=restart, eta=eta):
+                result = sample([5, 2, 5])
+                self.assertTrue(torch.equal(result[0], result[2]))
+                self.assertFalse(torch.equal(result[0], result[1]))
+                self.assertTrue(torch.equal(result[[1, 0]], sample([2, 5])))
+                self.assertTrue(torch.equal(result[1:2], sample([2])))
+
     def test_turbo_preset_is_effectively_euler(self):
         preset = PRESETS["turbo"]
         sigmas = build_schedule(preset["steps"], restart_frac=preset["restart_frac"],
@@ -80,6 +106,23 @@ class SamplingTests(unittest.TestCase):
         # the linear derivative from .9 to .7 contributes exactly -.16.
         torch.testing.assert_close(inputs[2], torch.full_like(inputs[2], -.26))
 
+    def test_ab2_handles_repeated_float32_sigmas_at_tiny_denoise(self):
+        sigmas = build_sampling_schedule(8, denoise=1e-10)
+        self.assertTrue((sigmas[1:] == sigmas[:-1]).any())
+        model = Mock(side_effect=lambda x, sigma: x - sigma.reshape(-1, 1, 1, 1))
+        callback = Mock()
+        result = self.engine.cybermoss_sampler_loop(
+            model, latent(), sigmas, callback=callback, order=2)
+        self.assertEqual(model.call_count, 8)
+        self.assertEqual(callback.call_count, 8)
+        torch.testing.assert_close(result, torch.full_like(result, -sigmas[0].item()), rtol=0, atol=1e-8)
+
+    def test_repeated_sigma_is_a_no_op_even_with_eta(self):
+        def sample(grid):
+            return self.engine.cybermoss_sampler_loop(
+                lambda x, sigma: x * .5, latent(), torch.tensor(grid), eta0=1, order=2)
+        self.assertTrue(torch.equal(sample([1., 1., .6, .6, .4, 0.]), sample([1., .6, .4, 0.])))
+
     def test_eta_gate_cuts_off_and_ramps(self):
         eta = self.engine._gated_eta
         for gate in (0, .1, .35, .5, 1):
@@ -98,6 +141,20 @@ class SamplingTests(unittest.TestCase):
         first = self.engine.cybermoss_sampler_loop(**kwargs, eta0=1, restart_seed=42)
         second = self.engine.cybermoss_sampler_loop(**kwargs, eta0=0, restart_seed=84)
         self.assertTrue(torch.equal(first, second))
+
+    def test_float32_restart_sigma_at_gate_does_not_inject_noise(self):
+        sigmas = build_schedule(8, restart_frac=.25, sigma_r=.8, plunge=True)
+        boundary = sigmas[-2]
+        self.assertGreater(float(boundary), .4)
+        self.assertEqual(self.engine._gated_eta(float(boundary), 1, .4), 0)
+        above = torch.nextafter(boundary, torch.ones_like(boundary))
+        self.assertEqual(self.engine._gated_eta(float(above), 1, .4), 1)
+
+        def sample(gate):
+            return self.engine.cybermoss_sampler_loop(
+                lambda x, sigma: x * .5, latent(), sigmas, eta0=1, sigma_gate=gate)
+        self.assertTrue(torch.equal(sample(.40), sample(.41)))
+        self.assertFalse(torch.equal(sample(.40), sample(.39)))
 
     def test_contraction_only_affects_initial_noise(self):
         noise = torch.ones(1, 128, 2, 2)
@@ -139,6 +196,7 @@ class SamplingTests(unittest.TestCase):
             else:
                 self.assertIs(guider.conds["negative"], negative)
             self.assertEqual(self.modules.comfy.sample.prepare_noise.call_args.args[2], [2, 5])
+            self.assertEqual(guider.sample.call_args.args[2].extra_options["batch_index"], [2, 5])
             self.assertIsNot(out, samples)
             self.assertIs(out["noise_mask"], mask)
             self.assertEqual(out["custom"], "preserved")
@@ -146,10 +204,15 @@ class SamplingTests(unittest.TestCase):
             self.assertEqual(samples["downscale_ratio_spacial"], 8)
             self.assertEqual(samples["samples"].count_nonzero(), 0)
 
-    def test_cfg_above_one_requires_negative(self):
-        with self.assertRaisesRegex(ValueError, "needs negative conditioning"):
-            self.engine.run_sampling(object(), [], None, {"samples": latent()},
-                                     build_schedule(2), seed=0, cfg=3.0)
+    def test_cfg_other_than_one_requires_nonempty_negative_conditioning(self):
+        for cfg in (0., .5, 3.):
+            for missing in (None, [], ()):
+                with self.subTest(cfg=cfg, negative=missing), self.assertRaisesRegex(
+                        ValueError, "needs negative conditioning"):
+                    self.engine.run_sampling(object(), [], missing, {"samples": latent()},
+                                             build_schedule(2), seed=0, cfg=cfg)
+        self.modules.comfy.sample.prepare_noise.assert_not_called()
+        self.engine.run_sampling(object(), [], [], {"samples": latent()}, build_schedule(2), seed=0, cfg=1)
 
     def test_model_and_skip_layer_checks(self):
         negative = [[torch.zeros(1, 2, 3), {}]]
@@ -184,6 +247,7 @@ class SamplingTests(unittest.TestCase):
         model_base.MOSSImage = native
         models = (native, official, type("NativeWrapper", (native,), {}),
                   type("OfficialWrapper", (official,), {}))
+        negative = [[torch.zeros(1, 2, 3), {}]]
         with patch.dict(sys.modules, {"comfy.model_base": model_base}), \
              patch.object(self.modules.comfy, "model_base", model_base, create=True):
             for cls in models:
@@ -192,10 +256,10 @@ class SamplingTests(unittest.TestCase):
                     base.diffusion_model = types.SimpleNamespace(layers=[None] * 42)
                     model = types.SimpleNamespace(model=base)
                     self.assertEqual(self.engine._moss_layer_count(model), 42)
-                    self.engine.run_sampling(model, [], [], {"samples": latent()},
+                    self.engine.run_sampling(model, [], negative, {"samples": latent()},
                                              build_schedule(2), seed=0, cfg=3, skip_layers=(22,))
                     with self.assertRaisesRegex(ValueError, "outside this model's layers"):
-                        self.engine.run_sampling(model, [], [], {"samples": latent()},
+                        self.engine.run_sampling(model, [], negative, {"samples": latent()},
                                                  build_schedule(2), seed=0, cfg=3, skip_layers=(42,))
             with self.assertRaisesRegex(ValueError, "got Krea2"):
                 self.engine._moss_layer_count(moss_model(class_name="Krea2"))

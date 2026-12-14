@@ -4,6 +4,7 @@ One guider keeps the workflow's patched model active for the full trajectory.
 The engine is derived from ComfyUI-KreaPhoton via ComfyUI-CyberKrea-Sampler;
 see README for attribution.
 """
+from ctypes import c_float
 import math
 
 import comfy.model_management
@@ -13,7 +14,7 @@ import comfy.utils
 import torch
 
 from .guidance import CyberMOSSGuider
-from .noise import contract_noise
+from .noise import contract_noise, make_step_noise
 
 
 def _smoothstep(x: float) -> float:
@@ -40,9 +41,12 @@ def _gated_eta(sigma_next: float, eta0: float, sigma_gate: float, gate_hi: float
 
     A gate at/above gate_hi uses a hard cutoff because the ramp has no width.
     """
-    if sigma_next <= sigma_gate:
+    # Match the schedule's float32 precision at both edges of the ramp.
+    # For example, a stored sigma of 0.4 is slightly above Python's 0.4.
+    sigma32 = c_float(sigma_next).value
+    if sigma32 <= c_float(sigma_gate).value:
         return 0.0
-    if gate_hi <= sigma_gate:
+    if sigma32 >= c_float(gate_hi).value:
         return eta0
     u = (sigma_next - sigma_gate) / (gate_hi - sigma_gate)
     return eta0 * _smoothstep(u)
@@ -51,11 +55,11 @@ def _gated_eta(sigma_next: float, eta0: float, sigma_gate: float, gate_hi: float
 @torch.no_grad()
 def cybermoss_sampler_loop(model, x, sigmas, extra_args=None, callback=None, disable=None,
                             detail_amount=0.0, detail_start=0.15, detail_end=0.95, detail_peak=0.6,
-                            order=1, eta0=0.0, sigma_gate=0.10, restart_seed=0):
+                            order=1, eta0=0.0, sigma_gate=0.10, restart_seed=0, batch_index=None):
     extra_args = {} if extra_args is None else extra_args
     s_in = x.new_ones([x.shape[0]])
     n = len(sigmas) - 1
-    gen = torch.Generator(device="cpu").manual_seed((int(restart_seed) + 0x5EED) & 0xffffffffffffffff)
+    step_noise = make_step_noise(restart_seed, batch_index)
     old_d = None
     old_dt = None
 
@@ -65,7 +69,7 @@ def cybermoss_sampler_loop(model, x, sigmas, extra_args=None, callback=None, dis
 
         # Schedules encode a restart as an ascending jump from zero.
         if s_next > s_cur:
-            eps = torch.randn(x.shape, generator=gen, device="cpu").to(x)
+            eps = step_noise(x)
             x = (1.0 - s_next) * x + s_next * eps
             old_d = None
             old_dt = None
@@ -90,8 +94,12 @@ def cybermoss_sampler_loop(model, x, sigmas, extra_args=None, callback=None, dis
             callback({"x": x, "i": i, "sigma": sigmas[i],
                       "sigma_hat": sigmas[i], "denoised": denoised})
 
-        if is_final:
-            x = denoised
+        # Float32 rounding can collapse adjacent sigmas at tiny denoise.
+        # Keep the evaluation and progress count, but never store a zero
+        # step width for AB2 or advance the noise stream on a no-op.
+        if is_final or s_next == s_cur:
+            if is_final:
+                x = denoised
             old_d = None
             old_dt = None
             continue
@@ -107,7 +115,7 @@ def cybermoss_sampler_loop(model, x, sigmas, extra_args=None, callback=None, dis
             renoise_coeff = max(0.0, s_next ** 2 - sigma_down ** 2 * alpha_next ** 2 / alpha_down ** 2) ** 0.5
             ratio = sigma_down / s_cur
             x = ratio * x + (1.0 - ratio) * denoised
-            eps = torch.randn(x.shape, generator=gen, device="cpu").to(x)
+            eps = step_noise(x)
             x = (alpha_next / alpha_down) * x + eps * renoise_coeff
             old_d = None
             old_dt = None
@@ -173,12 +181,21 @@ def _moss_layer_count(model):
         return None
 
 
-def _prepare_latent(model, latent_dict):
+def prepare_latent(model, latent_dict):
+    """Convert empty inputs and validate the shape before sampling or preview."""
     samples = latent_dict["samples"]
     ratio = latent_dict.get("downscale_ratio_spacial")
     if ratio is None:
-        return comfy.sample.fix_empty_latent_channels(model, samples)
-    return comfy.sample.fix_empty_latent_channels(model, samples, ratio)
+        latent = comfy.sample.fix_empty_latent_channels(model, samples)
+    else:
+        latent = comfy.sample.fix_empty_latent_channels(model, samples, ratio)
+    if latent.ndim != 4 or latent.shape[1] != LATENT_CHANNELS:
+        raise ValueError(
+            "CyberMOSS requires a MOSS-Image / Flux2 latent with shape "
+            f"(batch, 128, height/16, width/16); got {tuple(latent.shape)}. "
+            "Connect a MOSS-Image model and a compatible latent, such as CyberMOSS Empty Latent."
+        )
+    return latent
 
 
 def run_sampling(model, positive, negative, latent_dict, sigmas, *, seed,
@@ -187,13 +204,7 @@ def run_sampling(model, positive, negative, latent_dict, sigmas, *, seed,
                  order=1, eta0=0.0, sigma_gate=0.10):
     """Sample one MOSS-Image batch using the same patched model throughout."""
     layer_count = _moss_layer_count(model)
-    latent = _prepare_latent(model, latent_dict)
-    if latent.ndim != 4 or latent.shape[1] != LATENT_CHANNELS:
-        raise ValueError(
-            "CyberMOSS requires a MOSS-Image / Flux2 latent with shape "
-            f"(batch, 128, height/16, width/16); got {tuple(latent.shape)}. "
-            "Connect a MOSS-Image model and a compatible latent, such as CyberMOSS Empty Latent."
-        )
+    latent = prepare_latent(model, latent_dict)
 
     cfg = float(cfg)
     if not math.isfinite(cfg) or cfg < 0:
@@ -206,22 +217,23 @@ def run_sampling(model, positive, negative, latent_dict, sigmas, *, seed,
             raise ValueError(
                 f"skip_layers {outside} is outside this model's layers 0-{layer_count - 1}."
             )
-    if negative is None:
+    if not negative:
         if use_cfg:
             raise ValueError(
-                f"CFG {cfg:g} needs negative conditioning. MOSS-Image uses an empty negative "
-                "prompt: connect a text encode node with empty text, or set cfg to 1."
+                f"CFG {cfg:g} needs negative conditioning. Connect a text encoder with "
+                "an empty prompt or set cfg to 1. An empty conditioning list is invalid."
             )
         negative = zero_conditioning(positive)
 
-    noise = comfy.sample.prepare_noise(latent, seed, latent_dict.get("batch_index"))
+    batch_index = latent_dict.get("batch_index")
+    noise = comfy.sample.prepare_noise(latent, seed, batch_index)
     noise = contract_noise(noise, strength=contraction)
 
     sampler = comfy.samplers.KSAMPLER(cybermoss_sampler_loop, extra_options={
         "detail_amount": float(detail_amount), "detail_start": float(detail_start),
         "detail_end": float(detail_end), "detail_peak": float(detail_peak),
         "order": int(order), "eta0": float(eta0), "sigma_gate": float(sigma_gate),
-        "restart_seed": int(seed),
+        "restart_seed": int(seed), "batch_index": batch_index,
     })
 
     guider = CyberMOSSGuider(model, cfg=cfg, skip_layers=skip_layers)

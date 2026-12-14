@@ -10,7 +10,7 @@ import math
 
 from .guidance import parse_skip_layers
 from .presets import DEFAULT_PRESET, PRESETS, SHIFT
-from .sampling import run_sampling
+from .sampling import prepare_latent, run_sampling
 from .schedules import SCHEDULE_MODES, build_sampling_schedule
 
 
@@ -109,13 +109,18 @@ def _live_preview(method):
         args.preview_method = previous
 
 
-def _result_with_preview(output, vae):
+def _result_with_preview(output, vae, *, preview_model=None):
     if vae is None:
         return (output,)
 
     import nodes as comfy_nodes
 
-    images = vae.decode(output["samples"][:1])
+    samples = output["samples"][:1]
+    if preview_model is not None:
+        # Zero denoise bypasses sampling. Convert only a copy of the first
+        # image so that the original LATENT and its size hints pass through.
+        samples = prepare_latent(preview_model, {**output, "samples": samples.clone()})
+    images = vae.decode(samples)
     if images.ndim == 5:
         images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
     ui = comfy_nodes.PreviewImage().save_images(
@@ -232,8 +237,9 @@ class CyberMOSSSampler:
                 }),
                 "denoise": ("FLOAT", {
                     "default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "1 generates from noise; below 1 refines an existing latent "
-                               "without restart/plunge. 0 passes it through unchanged. "
+                    "tooltip": "1 generates from noise. Below 1, refinement skips restart and plunge. "
+                               "With few steps, values near 1 can still start from pure noise. "
+                               "0 passes the input through unchanged. "
                                "Preserved when switching presets.",
                 }),
                 "preview_method": (PREVIEW_METHODS, {
@@ -263,7 +269,7 @@ class CyberMOSSSampler:
             detail, eta0, sigma_gate, contraction, schedule_mode, denoise,
         )
         if settings["denoise"] == 0:
-            return _result_with_preview(latent_image, vae)
+            return _result_with_preview(latent_image, vae, preview_model=model)
         sigmas = build_sampling_schedule(
             settings["steps"],
             schedule_mode=settings["schedule_mode"],

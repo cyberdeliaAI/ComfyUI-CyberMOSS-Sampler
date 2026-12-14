@@ -32,8 +32,8 @@ by Kostiantyn Hrytsuk.
 | `model` | The final MOSS-Image model from your model chain. Connect it after LoRAs. |
 | `positive` | Positive conditioning from your prompt. |
 | `latent_image` | A 128-channel MOSS-Image / Flux2 latent at 1/16 of the image size, such as the output from CyberMOSS Empty Latent. ComfyUI's own Empty Latent Image also works; it is converted before sampling. |
-| `seed` | Controls the initial noise and all seeded sampling-noise streams for reproducible runs. |
-| `negative` | Negative conditioning, used when `cfg` is not 1. Required for the full presets. MOSS-Image's reference uses an empty negative prompt: a text encode node with empty text. Ignored at CFG 1. |
+| `seed` | Controls initial, restart and ancestral noise. With ComfyUI's Latent Batch Seed Behavior set to `fixed`, all images share the same noise draws. |
+| `negative` | Required when `cfg` differs from 1, including both full presets. For the MOSS-Image reference, connect a text encoder with an empty prompt. An empty conditioning list is invalid for CFG guidance. |
 | `vae` | Optional. Fully decodes the first image in the batch and displays a thumbnail on the node. This costs a full VAE decode for that image; the complete LATENT output is unchanged. |
 
 ### Sampler controls
@@ -56,7 +56,7 @@ then change any individual value without losing the rest of that preset.
 | `sigma_gate` | Eta noise is disabled at or below this sigma. Below `0.35`, strength ramps up to `eta0` at sigma `0.35`. A gate of `0.35` or higher uses a hard cutoff. |
 | `contraction` | Multiplies the initial noise: `1.0` leaves it unchanged, `0.70` is the turbo value, and `0` removes it. Restart and ancestral noise are separate. Very low values are experimental. |
 | `schedule_mode` | `cybermoss` uses the CyberMOSS schedule with plunge and restart. At full denoise, `reference` follows the official MOSS training-grid scheduler; `simple` uses the continuous shift-5 grid for Turbo/DMD workflows. Both ignore plunge and restart. Below full denoise, `reference` and `simple` use a continuous schedule tail. Other manual controls still apply. |
-| `denoise` | `1.0` generates from noise. Values below 1 refine an existing or upscaled latent using the final requested steps of a longer, plain schedule, without plunge/restart. `0` returns the latent unchanged (an optional VAE thumbnail can still be decoded). |
+| `denoise` | `1.0` generates from noise. Lower values select a schedule tail without plunge or restart. `0` passes the original latent through unchanged and converts only the optional VAE preview to the model's latent format. |
 | `preview_method` | `default` follows ComfyUI's global preview setting. Explicit overrides are `auto`, `latent2rgb`, `taesd`, and `none`. TAESD requires `taef2_decoder` in `models/vae_approx`. The previous global setting is restored after sampling. |
 
 ### Presets
@@ -122,6 +122,11 @@ remain manually controllable. In `reference` mode refinement deliberately uses
 the same continuous tail as `simple`, since snapping a long expanded schedule
 to the training grid would merge steps and reduce the requested budget.
 Denoise is a schedule fraction, not a direct sigma value.
+
+With few steps, rounding can leave the full schedule in place. For example,
+at four steps and `denoise=0.81`, the schedule starts at sigma 1 and an
+unmasked input contributes no image information. Use `0.80` or less at four
+steps to retain some of the source.
 
 Preset changes preserve denoise. Set it back to `1.0` when returning to full
 text-to-image generation.
@@ -201,6 +206,10 @@ including their subclasses.
 
 After updating, also refresh the browser so it loads the matching frontend
 extensions and node metadata. See [CHANGELOG.md](CHANGELOG.md) for changes.
+
+Version 0.1.2 keeps existing presets and widget values. Workflows using
+explicit batch indices with restart or ancestral noise may produce different
+results because those noise draws now follow each image's batch index.
 
 When upgrading from 0.1.0, `reference` now selects the official MOSS grid at
 full denoise. To retain the old continuous reference grid, choose `simple`.

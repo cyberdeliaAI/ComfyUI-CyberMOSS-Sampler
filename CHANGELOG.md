@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.2
+
+- Fix the optional VAE preview at zero denoise with ComfyUI's standard
+  Empty Latent Image. Only the preview is converted to 128 channels.
+- Respect ComfyUI batch indices for restart and ancestral noise. A fixed
+  batch shares all noise draws. Batches without indices keep the previous
+  random stream.
+- Disable ancestral noise at the exact sigma gate even when the float32
+  schedule rounds the threshold upward.
+- Reject empty negative conditioning lists when CFG differs from 1. An
+  encoded empty prompt remains valid.
+- Handle repeated float32 sigmas at very low denoise without dividing by
+  zero in `euler_2m`. Preserve the step count and preview progress.
+
 ## 0.1.1
 
 - Accept the official OpenMOSS custom loader's MOSSImage class even when
